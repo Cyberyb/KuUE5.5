@@ -1,0 +1,164 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#include "Common.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+// Bound from FNormalOutlineVS/PS. Width is in world units, color is written directly to SceneColor.
+// 由 FNormalOutlineVS/PS 绑定。宽度使用世界单位，颜色会直接写入 SceneColor。
+float NormalOutlineWidth;
+uint NormalOutlineExpansionMode;
+float4 NormalOutlineColor;
+
+// Must match ENormalOutlineExpansionMode on the C++ component side.
+// 必须和 C++ 组件侧的 ENormalOutlineExpansionMode 枚举值保持一致。
+static const uint NORMAL_OUTLINE_EXPANSION_VERTEX_NORMAL = 0u;
+static const uint NORMAL_OUTLINE_EXPANSION_SMOOTH_FROM_CENTER = 1u;
+
+// Minimal interpolant set needed to evaluate the material clip mask in the pixel shader.
+// Pixel Shader 中执行材质裁剪所需的最小插值数据集合。
+struct FNormalOutlineVSToPS
+{
+	INVARIANT_OUTPUT float4 Position : SV_POSITION;
+	FVertexFactoryInterpolantsVSToPS Interps;
+
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	float3 PixelPositionExcludingWPO : TEXCOORD7;
+#endif
+};
+
+#define FVertexOutput FNormalOutlineVSToPS
+#define VertexFactoryGetInterpolants VertexFactoryGetInterpolantsVSToPS
+
+#if VERTEXSHADER
+float3 GetNormalOutlineExpansionDirection(FVertexFactoryInput Input, FVertexFactoryIntermediates VFIntermediates, float4 WorldPosition)
+{
+	if (NormalOutlineExpansionMode == NORMAL_OUTLINE_EXPANSION_SMOOTH_FROM_CENTER)
+	{
+		const FInstanceSceneData InstanceData = GetInstanceData(VFIntermediates);
+		float3 CenterInstanceSpace = InstanceData.LocalBoundsCenter;
+
+#if USE_INSTANCING
+		// LocalBoundsCenter is in instance-local space. Convert it to primitive-local space before applying LocalToWorld.
+		// LocalBoundsCenter 位于实例局部空间。应用 LocalToWorld 前，先转换到 Primitive 局部空间。
+		CenterInstanceSpace = mul(float4(CenterInstanceSpace, 1.0f), GetInstanceTransform(VFIntermediates)).xyz;
+#endif
+
+		// Expanding away from the bounds center gives split hard-edge vertices the same direction at the same position.
+		// This avoids cube-like meshes separating into six pushed-out faces when vertex normals are per-face.
+		// 从 Bounds 中心向外扩张，可以让硬边拆分出来的多个顶点在同一位置得到相同外扩方向。
+		// 这能避免立方体这类模型因为面法线不同而变成六个被分别推出的面。
+		const float3 CenterTranslatedWorld = TransformLocalToTranslatedWorld(CenterInstanceSpace, InstanceData.LocalToWorld).xyz;
+		const float3 CenterToVertex = WorldPosition.xyz - CenterTranslatedWorld;
+		const float CenterToVertexLengthSq = dot(CenterToVertex, CenterToVertex);
+		if (CenterToVertexLengthSq > 1.0e-8f)
+		{
+			return CenterToVertex * rsqrt(CenterToVertexLengthSq);
+		}
+	}
+
+	// Fallback and explicit VertexNormal mode. This is best when the asset provides smooth outline normals.
+	// 兜底路径和显式 VertexNormal 模式。适合资产已经提供平滑描边法线的情况。
+	return normalize(VertexFactoryGetWorldNormal(Input, VFIntermediates));
+}
+
+void MainVertexShader(
+	FVertexFactoryInput Input,
+	out FVertexOutput Output
+#if USE_GLOBAL_CLIP_PLANE
+	, out float OutGlobalClipPlaneDistance : SV_ClipDistance
+#endif
+#if INSTANCED_STEREO
+	, out uint ViewportIndex : SV_ViewPortArrayIndex
+#endif
+	)
+{
+#if INSTANCED_STEREO
+	const uint EyeIndex = GetEyeIndexFromVF(Input);
+	ViewportIndex = EyeIndex;
+#endif
+
+	ResolvedView = ResolveViewFromVF(Input);
+
+	// Use the generated VertexFactory path so ISM instance transforms, culling data, and material inputs stay consistent
+	// with the main mesh batch submitted by UDistanceInstanceMeshComponent.
+	// 使用生成的 VertexFactory 路径，保证 ISM 实例变换、剔除数据和材质输入
+	// 与 UDistanceInstanceMeshComponent 提交的主体 MeshBatch 保持一致。
+	FVertexFactoryIntermediates VFIntermediates = GetVertexFactoryIntermediates(Input);
+	float4 WorldPosition = VertexFactoryGetWorldPosition(Input, VFIntermediates);
+	const float4 WorldPositionExcludingWPO = WorldPosition;
+	const float3x3 TangentToLocal = VertexFactoryGetTangentToLocal(Input, VFIntermediates);
+	FMaterialVertexParameters VertexParameters = GetMaterialVertexParameters(Input, VFIntermediates, WorldPosition.xyz, TangentToLocal);
+
+	// Preserve material WPO first, then build the outline shell from the animated/deformed position.
+	// 先保留材质 WPO，再基于动画/变形后的顶点位置构建外扩描边壳。
+	WorldPosition.xyz += GetMaterialWorldPositionOffset(VertexParameters);
+	WorldPosition.xyz += GetNormalOutlineExpansionDirection(Input, VFIntermediates, WorldPosition) * NormalOutlineWidth;
+
+	// VertexFactoryGetRasterizedWorldPosition lets each vertex factory make any final rasterization adjustment.
+	// VertexFactoryGetRasterizedWorldPosition 允许不同 VertexFactory 在光栅化前做最后的位置修正。
+	const float4 RasterizedWorldPosition = VertexFactoryGetRasterizedWorldPosition(Input, VFIntermediates, WorldPosition);
+	Output.Position = INVARIANT(mul(RasterizedWorldPosition, ResolvedView.TranslatedWorldToClip));
+
+#if USE_GLOBAL_CLIP_PLANE
+	OutGlobalClipPlaneDistance = dot(ResolvedView.GlobalClippingPlane, float4(WorldPosition.xyz, 1));
+#endif
+
+	Output.Interps = VertexFactoryGetInterpolants(Input, VFIntermediates, VertexParameters);
+
+#if INSTANCED_STEREO
+	Output.Interps.EyeIndex = EyeIndex;
+#endif
+
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	Output.PixelPositionExcludingWPO = WorldPositionExcludingWPO.xyz;
+#endif
+}
+#endif
+
+#if PIXELSHADER
+void MainPixelShader(
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position,
+	FVertexFactoryInterpolantsVSToPS Input
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	, float3 PixelPositionExcludingWPO : TEXCOORD7
+#endif
+	OPTIONAL_IsFrontFace
+	, out float4 OutColor : SV_Target0
+#if MATERIALBLENDING_MASKED_USING_COVERAGE
+	, out uint OutCoverage : SV_Coverage
+#endif
+	)
+{
+#if INSTANCED_STEREO
+	ResolvedView = ResolveView(Input.EyeIndex);
+#else
+	ResolvedView = ResolveView();
+#endif
+
+	FMaterialPixelParameters MaterialParameters = GetMaterialPixelParameters(Input, SvPosition);
+	FPixelMaterialInputs PixelMaterialInputs;
+
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	// Some material expressions need the pre-offset world position while evaluating clip/coverage.
+	// 某些材质表达式在计算裁剪/覆盖率时需要未应用偏移前的世界位置。
+	const float4 ScreenPosition = SvPositionToResolvedScreenPosition(SvPosition);
+	const float3 TranslatedWorldPosition = SvPositionToResolvedTranslatedWorld(SvPosition);
+	CalcMaterialParametersEx(MaterialParameters, PixelMaterialInputs, SvPosition, ScreenPosition, bIsFrontFace, TranslatedWorldPosition, PixelPositionExcludingWPO);
+#else
+	CalcMaterialParameters(MaterialParameters, PixelMaterialInputs, SvPosition, bIsFrontFace);
+#endif
+
+#if MATERIALBLENDING_MASKED_USING_COVERAGE
+	// Keep masked materials from turning cards or cutout sections into solid outline hulls.
+	// 避免 Masked 材质的卡片或镂空区域被错误绘制成完整实体描边壳。
+	OutCoverage = DiscardMaterialWithPixelCoverage(MaterialParameters, PixelMaterialInputs);
+#else
+	GetMaterialCoverageAndClipping(MaterialParameters, PixelMaterialInputs);
+#endif
+
+	// The pass relies on raster/depth state for visibility. The pixel shader only writes the configured outline color.
+	// 描边可见性由光栅化和深度状态控制，Pixel Shader 只负责输出配置的描边颜色。
+	OutColor = NormalOutlineColor;
+}
+#endif
